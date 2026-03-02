@@ -72,9 +72,7 @@ class AuthUserRegisterSerializer(serializers.Serializer):
         machine_info = get_client_info(self.context['request'])
         location_info = get_location_info(ip_address)
 
-        user = CustomUser.objects.create(**validated_data)
-        user.set_password(validated_data['password'])
-        user.save()
+        user = CustomUser.objects.create_user(**validated_data)
 
         send_notification_email_task.delay(validated_data['email'], machine_info, location_info)
 
@@ -102,6 +100,19 @@ class AuthUserSignInSerializer(serializers.Serializer):
         if not user:
             raise serializers.ValidationError("E-mail não registrado.")
 
+        # Verificar bloqueio de conta
+        if user.failed_login_attempts >= MAX_FAILED_ATTEMPTS:
+            lockout_time = timedelta(minutes=LOCKOUT_TIME)
+            current_time = timezone.now()
+
+            if user.last_failed_login and (current_time - user.last_failed_login) < lockout_time:
+                logger.info("Muitas tentativas de login. Tente novamente em {} minutos.".format(LOCKOUT_TIME))
+                raise serializers.ValidationError("Muitas tentativas de login. Tente novamente em {} minutos.".format(LOCKOUT_TIME))
+            else:
+                # O tempo de bloqueio passou, resetar tentativas
+                user.failed_login_attempts = 0
+                user.save()
+
         user_authenticated = authenticate(username=email, password=password)
 
         if user_authenticated:
@@ -119,19 +130,11 @@ class AuthUserSignInSerializer(serializers.Serializer):
             return response_data
         else:
             user.failed_login_attempts += 1
-            user.last_failed_login = datetime.now()
+            user.last_failed_login = timezone.now()
             user.save()
 
             if user.failed_login_attempts >= MAX_FAILED_ATTEMPTS:
-                lockout_time = timedelta(minutes=LOCKOUT_TIME)
-                current_time = datetime.now()
-
-                if user.last_failed_login and (current_time - user.last_failed_login) > lockout_time:
-                    user.failed_login_attempts = 0
-                    user.save()
-                else:
-                    logger.info("Muitas tentativas de login. Tente novamente em {} minutos.".format(LOCKOUT_TIME))
-                    raise serializers.ValidationError("Muitas tentativas de login. Tente novamente em {} minutos.".format(LOCKOUT_TIME))
+                 raise serializers.ValidationError("Muitas tentativas de login. Tente novamente em {} minutos.".format(LOCKOUT_TIME))
 
             raise serializers.ValidationError("Unable to log in with provided credentials.",code='authentication_failed')
 
@@ -175,17 +178,9 @@ class AuthUserOtpSerializer(serializers.Serializer):
         if otp_data.is_used:
             raise serializers.ValidationError('Este OTP já foi utilizado.')
 
-        # Calculando a diferença de tempo entre agora e a criação do OTP
+        # Verificar se o OTP expirou
         current_time = timezone.now()
-        time_difference = current_time - otp_data.expiry_datetime
-
-        # Logging
-        logger.info(f"Expiry DateTime for OTP: {otp_data.expiry_datetime}")
-        logger.info(f"Current DateTime: {current_time}")
-        logger.info(f"Time Difference: {time_difference}")
-
-        # Verificar se a diferença de tempo é maior que 10 minutos
-        if time_difference > timedelta(hours=1):
+        if current_time > otp_data.expiry_datetime:
             raise serializers.ValidationError('O OTP expirou.')
 
         token_value = f"{str(otp_data.id)}/{otp_data.token}"
